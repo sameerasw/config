@@ -658,23 +658,88 @@ find_built_apk() {
 }
 
 # --- Mac stats during Gradle builds ---
-mac_thermal_state() {
-  local therm limit
+MAC_TEMP_BIN="${XDG_CACHE_HOME:-$HOME/.cache}/android-build/mactemp-v1"
+
+mac_temp_helper() {
+  [[ -x "$MAC_TEMP_BIN" ]] && { echo "$MAC_TEMP_BIN"; return 0; }
+  command -v clang >/dev/null 2>&1 || return 1
+  local dir src
+  dir=$(dirname "$MAC_TEMP_BIN")
+  mkdir -p "$dir" || return 1
+  src="$dir/mactemp.m"
+  cat > "$src" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <IOKit/hidsystem/IOHIDEventSystemClient.h>
+
+typedef struct __IOHIDEvent *IOHIDEventRef;
+typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
+IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef);
+int IOHIDEventSystemClientSetMatching(IOHIDEventSystemClientRef, CFDictionaryRef);
+IOHIDEventRef IOHIDServiceClientCopyEvent(IOHIDServiceClientRef, int64_t, int32_t, int64_t);
+CFStringRef IOHIDServiceClientCopyProperty(IOHIDServiceClientRef, CFStringRef);
+double IOHIDEventGetFloatValue(IOHIDEventRef, int32_t);
+
+int main(void) {
+  @autoreleasepool {
+    IOHIDEventSystemClientRef sys = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    NSDictionary *match = @{@"PrimaryUsagePage": @0xff00, @"PrimaryUsage": @5};
+    IOHIDEventSystemClientSetMatching(sys, (__bridge CFDictionaryRef)match);
+    NSArray *services = CFBridgingRelease(IOHIDEventSystemClientCopyServices(sys));
+    double cpu = 0, batt = 0;
+    for (id s in services) {
+      IOHIDServiceClientRef sc = (__bridge IOHIDServiceClientRef)s;
+      NSString *name = CFBridgingRelease(IOHIDServiceClientCopyProperty(sc, CFSTR("Product")));
+      IOHIDEventRef ev = IOHIDServiceClientCopyEvent(sc, 15, 0, 0);
+      if (!ev) continue;
+      double t = IOHIDEventGetFloatValue(ev, 15 << 16);
+      CFRelease(ev);
+      if (t <= 0 || t > 150) continue;
+      if ([name containsString:@"tdie"] || [name hasSuffix:@"MTR Temp Sensor"]) { if (t > cpu) cpu = t; }
+      else if ([name hasPrefix:@"gas gauge battery"]) { if (t > batt) batt = t; }
+    }
+    const char *states[] = {"Nominal", "Fair", "Serious", "Critical"};
+    NSInteger st = [[NSProcessInfo processInfo] thermalState];
+    printf("%s|%.0f|%.0f\n", states[st >= 0 && st < 4 ? st : 0], cpu, batt);
+    CFRelease(sys);
+  }
+  return 0;
+}
+EOF
+  clang -fobjc-arc -O2 -framework Foundation -framework IOKit "$src" -o "$MAC_TEMP_BIN" >/dev/null 2>&1 || return 1
+  echo "$MAC_TEMP_BIN"
+}
+
+mac_thermal_rank() {
+  case "$1" in
+    Fair) echo 1 ;;
+    Serious) echo 2 ;;
+    Critical|Throttled*) echo 3 ;;
+    *) echo 0 ;;
+  esac
+}
+
+# Prints: state|cpu_c|batt_c
+mac_thermal_info() {
+  local out="" therm limit state="Nominal"
+  [[ -n "${MAC_TEMP_CMD:-}" ]] && out=$("$MAC_TEMP_CMD" 2>/dev/null || true)
+  if [[ -n "$out" ]]; then
+    echo "$out"
+    return 0
+  fi
   therm=$(pmset -g therm 2>/dev/null || true)
   limit=$(echo "$therm" | grep -oE "CPU_Speed_Limit[[:space:]]*=[[:space:]]*[0-9]+" | grep -oE "[0-9]+$" || true)
   if [[ -n "$limit" && "$limit" -lt 100 ]]; then
-    echo "Throttled ${limit}%"
+    state="Throttled ${limit}%"
   elif echo "$therm" | grep -qiE "thermal warning level[^0-9]*[1-9]"; then
-    echo "Warm"
-  else
-    echo "Nominal"
+    state="Fair"
   fi
+  echo "${state}|0|0"
 }
 
-# Prints: thermal|load|cpus|mem_free_pct|java_cpu|java_rss_mb
+# Prints: state|cpu_c|batt_c|load|cpus|mem_free_pct|java_cpu|java_rss_mb
 mac_stats_snapshot() {
   local thermal load cpus mem java
-  thermal=$(mac_thermal_state)
+  thermal=$(mac_thermal_info)
   load=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')
   cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 1)
   mem=$(memory_pressure -Q 2>/dev/null | grep -oE "[0-9]+%" | tr -d '%' || true)
@@ -682,77 +747,375 @@ mac_stats_snapshot() {
   echo "${thermal}|${load}|${cpus}|${mem}|${java}"
 }
 
+TEMP_LEVEL_CODES=(81 77 220 208 203)
+
+mac_is_fanless() {
+  system_profiler SPHardwareDataType 2>/dev/null | grep -q "Model Name: MacBook Air"
+}
+
+# Prints 0 cool, 1 normal, 2 warm, 3 hot, 4 critical
+temp_level() {
+  local t="${1:-0}" level=0 limit
+  shift
+  for limit in "$@"; do
+    (( t >= limit )) && level=$(( level + 1 ))
+  done
+  echo "$level"
+}
+
+cpu_temp_level() {
+  if (( MAC_TEMP_FANLESS )); then
+    temp_level "$1" 60 80 90 100
+  else
+    temp_level "$1" 50 70 80 90
+  fi
+}
+
+batt_temp_level() {
+  temp_level "$1" 35 40 45 50
+}
+
+# --- Persistent status bar (bottom 3 rows, outside the scroll region) ---
+BAR_ACTIVE=0
+BAR_PID=""
+BAR_DIR=""
+BAR_ROWS=3
+BAR_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/android-build"
+BAR_LABEL=""
+
+# State line: mode|label|start_epoch|task_permille|prev_duration|last_result
+bar_write_state() {
+  [[ -n "$BAR_DIR" ]] || return 0
+  printf '%s|%s|%s|%s|%s|%s\n' "$@" > "$BAR_DIR/state.tmp" && mv -f "$BAR_DIR/state.tmp" "$BAR_DIR/state"
+  bar_redraw_now
+}
+
+bar_redraw_now() {
+  [[ -n "$BAR_PID" ]] && kill -USR1 "$BAR_PID" 2>/dev/null
+  return 0
+}
+
+bar_fmt_secs() {
+  local s="${1:-0}"
+  if (( s >= 60 )); then printf '%dm %02ds' $(( s / 60 )) $(( s % 60 )); else printf '%ds' "$s"; fi
+}
+
+bar_term_size() {
+  local size
+  size=$(stty size < /dev/tty 2>/dev/null || true)
+  BAR_TERM_LINES="${size%% *}"
+  BAR_TERM_COLS="${size##* }"
+  [[ "$BAR_TERM_LINES" =~ ^[0-9]+$ ]] || BAR_TERM_LINES=$(tput lines 2>/dev/null || echo 24)
+  [[ "$BAR_TERM_COLS" =~ ^[0-9]+$ ]] || BAR_TERM_COLS=$(tput cols 2>/dev/null || echo 80)
+}
+
+bar_set_region() {
+  printf '\0337\033[1;%dr\0338' "$(( BAR_TERM_LINES - BAR_ROWS ))"
+}
+
+bar_clear_rows() {
+  printf '\0337\033[r\033[%d;1H\033[J\0338' "$(( BAR_TERM_LINES - BAR_ROWS + 1 ))"
+}
+
+bar_start() {
+  (( BAR_ACTIVE )) && return 0
+  [[ -t 1 ]] || return 1
+  bar_term_size
+  (( BAR_TERM_LINES > BAR_ROWS + 5 )) || return 1
+  MAC_TEMP_CMD=$(mac_temp_helper 2>/dev/null || true)
+  MAC_TEMP_FANLESS=0
+  mac_is_fanless && MAC_TEMP_FANLESS=1
+  mkdir -p "$BAR_CACHE"
+  BAR_DIR=$(mktemp -d)
+  printf 'idle||0|0|0|\n' > "$BAR_DIR/state"
+  printf '\n%.0s' $(seq 1 "$BAR_ROWS")
+  printf '\033[%dA' "$BAR_ROWS"
+  bar_set_region
+  BAR_ACTIVE=1
+  ( bar_daemon "$$" ) </dev/null >/dev/tty 2>/dev/null &
+  BAR_PID=$!
+  disown "$BAR_PID" 2>/dev/null || true
+  trap 'bar_stop' EXIT
+  return 0
+}
+
+bar_stop() {
+  (( BAR_ACTIVE )) || return 0
+  BAR_ACTIVE=0
+  [[ -n "$BAR_PID" ]] && kill -TERM "$BAR_PID" 2>/dev/null
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$BAR_PID" 2>/dev/null || break
+    sleep 0.05
+  done
+  BAR_PID=""
+  bar_term_size
+  bar_clear_rows
+  rm -rf "$BAR_DIR"
+  BAR_DIR=""
+  return 0
+}
+
+clear() {
+  command clear "$@"
+  bar_redraw_now
+}
+
+bar_daemon() {
+  set +euo pipefail
+  trap '' INT
+  local parent="$1" redraw=0 tick=0 snap="" lines=0 cols=0 sleeper=""
+  trap 'redraw=1' USR1
+  trap '[[ -n "$sleeper" ]] && kill "$sleeper" 2>/dev/null; bar_term_size; bar_clear_rows; exit 0' TERM HUP
+
+  while true; do
+    if ! kill -0 "$parent" 2>/dev/null; then
+      bar_term_size
+      bar_clear_rows
+      exit 0
+    fi
+    bar_term_size
+    if [[ "$BAR_TERM_LINES" != "$lines" || "$BAR_TERM_COLS" != "$cols" ]]; then
+      lines="$BAR_TERM_LINES"; cols="$BAR_TERM_COLS"
+      bar_set_region
+    fi
+    if (( tick % 2 == 0 )) || [[ -z "$snap" ]]; then
+      snap=$(mac_stats_snapshot)
+      bar_track_peaks "$snap"
+    fi
+    bar_draw "$snap"
+    tick=$(( tick + 1 ))
+    redraw=0
+    sleep 1 &
+    sleeper=$!
+    wait "$sleeper" 2>/dev/null
+    kill "$sleeper" 2>/dev/null
+    sleeper=""
+  done
+}
+
+bar_track_peaks() {
+  local mode t c b l r
+  IFS='|' read -r mode _ < "$BAR_DIR/state" 2>/dev/null
+  [[ "$mode" == "build" ]] || return 0
+  IFS='|' read -r t c b l _ _ _ r <<< "$1"
+  local pt=Nominal pc=0 pb=0 pl=0 pr=0
+  [[ -f "$BAR_DIR/peaks" ]] && IFS='|' read -r pt pc pb pl pr < "$BAR_DIR/peaks"
+  (( $(mac_thermal_rank "$t") > $(mac_thermal_rank "$pt") )) && pt="$t"
+  (( ${c:-0} > pc )) && pc="${c:-0}"
+  (( ${b:-0} > pb )) && pb="${b:-0}"
+  awk -v a="$l" -v b="$pl" 'BEGIN { exit !(a > b) }' && pl="$l"
+  (( ${r:-0} > pr )) && pr="${r:-0}"
+  printf '%s|%s|%s|%s|%s\n' "$pt" "$pc" "$pb" "$pl" "$pr" > "$BAR_DIR/peaks.tmp" && mv -f "$BAR_DIR/peaks.tmp" "$BAR_DIR/peaks"
+}
+
+bar_item() {
+  BAR_ITEM_PLAIN+=("$1")
+  BAR_ITEM_FANCY+=("$2")
+}
+
+# Lays out queued items as "left ... right" across the terminal width into BAR_ROW; <split> is the index of the first right-aligned item.
+bar_layout_row() {
+  local split="$1" width=$(( BAR_TERM_COLS - 2 )) gap=3
+  local count=${#BAR_ITEM_PLAIN[@]} i lw=0 rw=0 keep_l="$split" keep_r
+  keep_r=$count
+  for (( i = 0; i < split; i++ )); do lw=$(( lw + ${#BAR_ITEM_PLAIN[$i]} + (i > 0 ? gap : 0) )); done
+  for (( i = split; i < count; i++ )); do rw=$(( rw + ${#BAR_ITEM_PLAIN[$i]} + (i > split ? gap : 0) )); done
+  while (( keep_r > split && lw + rw + gap > width )); do
+    keep_r=$(( keep_r - 1 ))
+    rw=$(( rw - ${#BAR_ITEM_PLAIN[$keep_r]} - (keep_r > split ? gap : 0) ))
+  done
+  while (( keep_l > 1 && lw + rw + (rw > 0 ? gap : 0) > width )); do
+    keep_l=$(( keep_l - 1 ))
+    lw=$(( lw - ${#BAR_ITEM_PLAIN[$keep_l]} - gap ))
+  done
+
+  local sp
+  printf -v sp '%*s' "$gap" ''
+  BAR_ROW=" "
+  for (( i = 0; i < keep_l; i++ )); do
+    (( i > 0 )) && BAR_ROW+="$sp"
+    BAR_ROW+="${BAR_ITEM_FANCY[$i]}"
+  done
+  local pad=$(( width - lw - rw ))
+  (( pad < 1 )) && pad=1
+  BAR_ROW+="$(printf '%*s' "$pad" '')"
+  for (( i = split; i < keep_r; i++ )); do
+    (( i > split )) && BAR_ROW+="$sp"
+    BAR_ROW+="${BAR_ITEM_FANCY[$i]}"
+  done
+  BAR_ITEM_PLAIN=(); BAR_ITEM_FANCY=()
+}
+
+bar_c() { printf '\033[38;5;%sm' "$1"; }
+
+bar_draw() {
+  local state cpu batt load cpus mem jcpu jrss
+  IFS='|' read -r state cpu batt load cpus mem jcpu jrss <<< "$1"
+  state="${state:-Nominal}"
+  local mode label start task_p prev_dur last
+  IFS='|' read -r mode label start task_p prev_dur last < "$BAR_DIR/state" 2>/dev/null
+  mode="${mode:-idle}"
+
+  local state_level=1 cpu_level=0 batt_level=0 level
+  case "$(mac_thermal_rank "$state")" in
+    1) state_level=2 ;;
+    2) state_level=3 ;;
+    3) state_level=4 ;;
+  esac
+  (( ${cpu:-0} > 0 )) && cpu_level=$(cpu_temp_level "$cpu")
+  (( ${batt:-0} > 0 )) && batt_level=$(batt_temp_level "$batt")
+  level=$state_level
+  (( cpu_level > level )) && level=$cpu_level
+  (( batt_level > level )) && level=$batt_level
+
+  local R=$'\033[0m' B=$'\033[1m' dim white accent width=$(( BAR_TERM_COLS - 2 ))
+  dim=$(bar_c 244); white=$(bar_c 255); accent=$(bar_c "${TEMP_LEVEL_CODES[$level]}")
+  BAR_ITEM_PLAIN=(); BAR_ITEM_FANCY=()
+
+  local track="" fill_p=-1 sweep=0
+  if [[ "$mode" == "build" ]]; then
+    local elapsed=$(( $(date +%s) - ${start:-0} )) t
+    bar_item "▶ ${label:-Building}" "${accent}▶ ${B}${white}${label:-Building}${R}"
+    [[ -n "$CONFIG_project_name" ]] && bar_item "$CONFIG_project_name" "${dim}${CONFIG_project_name}${R}"
+    local split=${#BAR_ITEM_PLAIN[@]}
+    if (( ${prev_dur:-0} > 0 )); then
+      local time_p=$(( elapsed * 1000 / prev_dur ))
+      (( time_p > 970 )) && time_p=970
+      fill_p=${task_p:-0}
+      (( time_p > fill_p )) && fill_p=$time_p
+      (( fill_p > 990 )) && fill_p=990
+      local left=$(( (1000 - fill_p) * prev_dur / 1000 ))
+      t="~$(bar_fmt_secs "$left") left"
+      bar_item "$t" "${dim}${t}${R}"
+      bar_item "$(( fill_p / 10 ))%" "${B}${accent}$(( fill_p / 10 ))%${R}"
+    else
+      sweep=$(( (elapsed * 6) % (width + 12) - 12 ))
+      bar_item "learning timings" "${dim}learning timings${R}"
+    fi
+    t="$(bar_fmt_secs "$elapsed")"
+    bar_item "$t" "${white}${t}${R}"
+  else
+    bar_item "● Idle" "${dim}● Idle${R}"
+    [[ -n "$CONFIG_project_name" ]] && bar_item "$CONFIG_project_name" "${dim}${CONFIG_project_name}${R}"
+    local split=${#BAR_ITEM_PLAIN[@]}
+    if [[ -n "$last" ]]; then
+      local fancy="${dim}${last}${R}"
+      fancy="${fancy//✓/$(bar_c 77)✓${dim}}"
+      fancy="${fancy//✗/$(bar_c 203)✗${dim}}"
+      bar_item "$last" "$fancy"
+    fi
+  fi
+  bar_layout_row "$split"
+  local row_status="$BAR_ROW"
+
+  local i on_color off_color=$(bar_c 237) done_cols=0
+  on_color="$accent"
+  (( fill_p >= 0 )) && done_cols=$(( fill_p * width / 1000 ))
+  track=" "
+  if [[ "$mode" == "build" ]] && (( fill_p < 0 )); then
+    local from=$(( sweep < 0 ? 0 : sweep )) to=$(( sweep + 12 )) before="" lit="" after=""
+    (( to > width )) && to=$width
+    (( to < from )) && to=$from
+    printf -v before '%*s' "$from" ''
+    printf -v lit '%*s' "$(( to - from ))" ''
+    printf -v after '%*s' "$(( width - to ))" ''
+    track+="${off_color}${before// /━}${on_color}${lit// /━}${off_color}${after// /━}${R}"
+  else
+    local on="" off=""
+    printf -v on '%*s' "$done_cols" ''
+    printf -v off '%*s' "$(( width - done_cols ))" ''
+    [[ "$mode" == "build" ]] || on_color="$off_color"
+    track+="${on_color}${on// /━}${off_color}${off// /━}${R}"
+  fi
+
+  local cpu_c batt_c state_c
+  cpu_c=$(bar_c "${TEMP_LEVEL_CODES[$cpu_level]}")
+  batt_c=$(bar_c "${TEMP_LEVEL_CODES[$batt_level]}")
+  state_c=$(bar_c "${TEMP_LEVEL_CODES[$state_level]}")
+  (( ${cpu:-0} > 0 )) && bar_item "CPU ${cpu}°C" "${dim}CPU ${B}${cpu_c}${cpu}°C${R}"
+  (( ${batt:-0} > 0 )) && bar_item "Batt ${batt}°C" "${dim}Batt ${B}${batt_c}${batt}°C${R}"
+  bar_item "$state" "${state_c}${state}${R}"
+  bar_item "Load ${load:-?}/${cpus:-?}" "${dim}Load ${white}${load:-?}${dim}/${cpus:-?}${R}"
+  bar_item "Mem ${mem:-?}% free" "${dim}Mem ${white}${mem:-?}%${dim} free${R}"
+  bar_item "Java ${jcpu:-0}% · ${jrss:-0} MB" "${dim}Java ${white}${jcpu:-0}%${dim} · ${white}${jrss:-0}${dim} MB${R}"
+  bar_layout_row "${#BAR_ITEM_PLAIN[@]}"
+  local row_stats="$BAR_ROW"
+
+  local top=$(( BAR_TERM_LINES - BAR_ROWS + 1 ))
+  printf '\0337\033[%d;1H\033[2K%s\033[%d;1H\033[2K%s\033[%d;1H\033[2K%s\033[0m\0338' \
+    "$top" "$track" "$(( top + 1 ))" "$row_status" "$(( top + 2 ))" "$row_stats"
+}
+
 run_gradle_with_stats() {
-  if [[ ! -t 1 ]]; then
+  local started_bar=0
+  if (( ! BAR_ACTIVE )); then
+    bar_start && started_bar=1
+  fi
+  if (( ! BAR_ACTIVE )); then
     "$@"
     return $?
   fi
 
-  local work fifo status_file
-  work=$(mktemp -d)
-  fifo="$work/out"
-  status_file="$work/status"
-  mkfifo "$fifo"
-
-  (
-    "$@" 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line"; done
-    echo "${PIPESTATUS[0]}" > "$status_file"
-    printf '\001DONE\n'
-  ) > "$fifo" &
-  local gradle_pid=$!
-  ( while true; do printf '\001TICK\n'; sleep 2; done ) > "$fifo" 2>/dev/null &
-  local tick_pid=$!
-  disown "$tick_pid" 2>/dev/null || true
-
-  local start snap="" status_text="" line
-  local worst="Nominal" peak_load=0 peak_rss=0
+  local label="${BAR_LABEL:-Build}" key hist prev_dur=0 hist_map="|" start
+  key=$(printf '%s|' "$PWD" "${@:2}" | cksum | awk '{print $1}')
+  hist="$BAR_CACHE/progress-$key"
+  if [[ -f "$hist" ]]; then
+    prev_dur=$(head -1 "$hist")
+    hist_map="|$(tail -n +2 "$hist" | awk '{ printf "%s=%s|", $2, $1 }')"
+  fi
+  [[ "$prev_dur" =~ ^[0-9]+$ ]] || prev_dur=0
   start=$(date +%s)
+  rm -f "$BAR_DIR/peaks"
+  local timeline="$BAR_DIR/timeline"
+  : > "$timeline"
+  bar_write_state build "$label" "$start" 0 "$prev_dur" ""
 
-  cleanup_stats() {
-    kill "$tick_pid" "$gradle_pid" 2>/dev/null || true
-    printf '\r\033[2K'
-    rm -rf "$work"
-  }
-  trap 'cleanup_stats; trap - INT; kill -INT $$' INT
+  local ps=() status=0
+  "$@" --console=plain 2>&1 | {
+    local line task frac best=0 s0=$SECONDS
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      printf '%s\n' "$line"
+      case "$line" in
+        "> Task "*|"> Configure project "*)
+          task="${line#> }"
+          task="${task% UP-TO-DATE}"; task="${task% FROM-CACHE}"; task="${task% NO-SOURCE}"; task="${task% SKIPPED}"
+          task="${task// /_}"
+          printf '%s %s\n' "$(( SECONDS - s0 ))" "$task" >> "$timeline"
+          case "$hist_map" in
+            *"|$task="*)
+              frac="${hist_map#*|"$task"=}"
+              frac="${frac%%|*}"
+              if (( frac > best )); then
+                best=$frac
+                bar_write_state build "$label" "$start" "$best" "$prev_dur" ""
+              fi
+              ;;
+          esac
+          ;;
+      esac
+    done
+  } || ps=("${PIPESTATUS[@]}")
+  status="${ps[0]:-0}"
 
-  draw_status() {
-    local cols thermal load cpus mem jcpu jrss text
-    cols=$(tput cols 2>/dev/null || echo 80)
-    IFS='|' read -r thermal load cpus mem jcpu jrss <<< "$snap"
-    text=" ⏱ $(( $(date +%s) - start ))s  Thermal ${thermal:-?}  Load ${load:-?}/${cpus:-?}  Mem free ${mem:-?}%  Java ${jcpu:-0}% CPU · ${jrss:-0} MB "
-    (( ${#text} > cols - 4 )) && text="${text:0:$(( cols - 4 ))}"
-    local color="$C_SUCCESS"
-    [[ "${thermal:-Nominal}" != "Nominal" ]] && color="$C_WARN"
-    [[ "${thermal:-}" == Throttled* ]] && color="$C_ERROR"
-    printf '\r\033[2K%b%s%b' "${C_BG_CARD}${color}" "$text" "$RESET"
-  }
+  local dur=$(( $(date +%s) - start )) result
+  if (( status == 0 )); then
+    if (( dur > 0 )) && [[ -s "$timeline" ]]; then
+      { echo "$dur"; awk -v d="$dur" '{ printf "%d %s\n", $1 * 1000 / d, $2 }' "$timeline"; } > "$hist.tmp" && mv -f "$hist.tmp" "$hist"
+    fi
+    result="last: ${label} ✓ $(bar_fmt_secs "$dur")"
+  else
+    result="last: ${label} ✗ $(bar_fmt_secs "$dur")"
+  fi
 
-  exec 3< "$fifo"
-  while IFS= read -r line <&3; do
-    case "$line" in
-      $'\001DONE') break ;;
-      $'\001TICK')
-        snap=$(mac_stats_snapshot)
-        local t l r
-        IFS='|' read -r t l _ _ _ r <<< "$snap"
-        awk -v a="$l" -v b="$peak_load" 'BEGIN { exit !(a > b) }' && peak_load="$l"
-        (( ${r:-0} > peak_rss )) && peak_rss="${r:-0}"
-        [[ "$t" != "Nominal" ]] && worst="$t"
-        ;;
-      *) printf '\r\033[2K%s\n' "$line" ;;
-    esac
-    draw_status
-  done
-  exec 3<&-
+  local pt=Nominal pc=0 pb=0 pl=0 pr=0 temps=""
+  [[ -f "$BAR_DIR/peaks" ]] && IFS='|' read -r pt pc pb pl pr < "$BAR_DIR/peaks"
+  (( pc > 0 )) && temps=", peak CPU ${pc}°C"
+  (( pb > 0 )) && temps+=", peak battery ${pb}°C"
+  echo -e "${C_MUTED}Mac during build: thermal ${pt}${temps}, peak load ${pl}, peak Java memory ${pr} MB${RESET}"
 
-  kill "$tick_pid" 2>/dev/null || true
-  wait "$gradle_pid" 2>/dev/null || true
-  local status=1
-  [[ -s "$status_file" ]] && status=$(cat "$status_file")
-  trap - INT
-  printf '\r\033[2K'
-  rm -rf "$work"
-  echo -e "${C_MUTED}Mac during build: thermal ${worst}, peak load ${peak_load}, peak Java memory ${peak_rss} MB${RESET}"
+  bar_write_state idle "" 0 0 0 "$result"
+  (( started_bar )) && bar_stop
   return "$status"
 }
 
@@ -764,6 +1127,7 @@ action_build() {
   local gradlew_bin="$GRADLEW"
   local start_time=$(date +%s)
 
+  local BAR_LABEL="${BAR_LABEL:-Debug build}"
   if run_gradle_with_stats "$gradlew_bin" "$CONFIG_gradle_task" --daemon; then
     local end_time=$(date +%s)
     local duration=$((end_time - start_time))
@@ -992,7 +1356,7 @@ action_build_release_flavor() {
   log_info "Starting Release build in ${C_MUTED}$CONFIG_project_dir${RESET}..."
   local start_time=$(date +%s)
   log_info "Running Gradle task(s): ${BOLD}${tasks[*]}${RESET}..."
-  if run_gradle_with_stats "$gradlew_bin" "${tasks[@]}" --daemon; then
+  if BAR_LABEL="Release build" run_gradle_with_stats "$gradlew_bin" "${tasks[@]}" --daemon; then
     local end_time=$(date +%s)
     local duration=$((end_time - start_time))
     log_success "Release build completed in ${BOLD}${duration}s${RESET}!"
@@ -1493,7 +1857,9 @@ with open(filepath, 'w') as f:
 
   log_info "Building & installing optimized debug..."
   local build_failed=0
+  BAR_LABEL="Optimized debug"
   action_build || build_failed=1
+  BAR_LABEL=""
 
   if [[ $build_failed -eq 0 ]]; then
     action_install || build_failed=1
@@ -1502,6 +1868,7 @@ with open(filepath, 'w') as f:
   # Explicitly restore and remove trap
   cleanup_optimized_block
   trap - EXIT INT TERM HUP
+  (( BAR_ACTIVE )) && trap 'bar_stop' EXIT
   CONFIG_gradle_task="$original_task"
 
   if [[ $build_failed -ne 0 ]]; then
@@ -2364,6 +2731,7 @@ devices_dispatch() {
 
 # --- Interactive TUI Dashboard ---
 show_dashboard() {
+  bar_start || true
   select_device
   set -o history
   history -c
@@ -2499,6 +2867,7 @@ quit_and_cleanup() {
       kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
     done
   fi
+  bar_stop
   exit 0
 }
 
