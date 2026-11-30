@@ -1,0 +1,14 @@
+{
+  "folders": [
+    {
+      "path": "../Balance"
+    },
+    {
+      "path": "../jetpack-common"
+    },
+    {
+      "path": "."
+    }
+  ],
+  "settings": {}
+}
