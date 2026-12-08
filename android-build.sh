@@ -15,7 +15,7 @@ esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_CONFIG="essentials.android.config"
 DEFAULT_TELEGRAM_CHAT_ID="-1001653455300"
-DEFAULT_TELEGRAM_TOPIC_ID="71368"
+DEFAULT_TELEGRAM_TOPIC_ID="149439"
 DEFAULT_CHANGELOG_SKIP_PATTERN="^(Community|New|Update) translations( |$)"
 
 # --- Styling & Colors ---
