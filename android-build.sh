@@ -555,6 +555,8 @@ discover_and_connect_mdns() {
   return 1
 }
 
+SELECTED_DEVICE=""
+
 select_device() {
   local force="${1:-false}"
   check_adb
@@ -590,7 +592,7 @@ select_device() {
   if [[ "$force" != "true" ]]; then
     local active_target="${SELECTED_DEVICE:-$CONFIG_target_device}"
     if [[ -n "$active_target" ]]; then
-      if echo "$devices_output" | grep -q "$active_target"; then
+      if echo "$devices_output" | awk '{print $1}' | grep -qxF -- "$active_target"; then
         SELECTED_DEVICE="$active_target"
         return 0
       else
@@ -1153,6 +1155,19 @@ action_build() {
   fi
 }
 
+# Some devices can't take a streamed install, so retry those failures with --no-streaming.
+adb_install() {
+  local apk="$1" out
+  if out=$(adb_cmd install -r -d "$apk" 2>&1); then
+    echo "$out"
+    return 0
+  fi
+  echo "$out"
+  [[ "$out" == *"failed to write"* || "$out" == *"splice failed"* ]] || return 1
+  log_warn "Streamed install failed, retrying without streaming..."
+  adb_cmd install --no-streaming -r -d "$apk"
+}
+
 action_install() {
   select_device
   log_info "Searching for APK in $CONFIG_project_dir..."
@@ -1174,7 +1189,7 @@ action_install() {
   local apk_size=$(ls -lh "$apk_file" | awk '{print $5}')
   log_info "Installing ${BOLD}$(basename "$apk_file")${RESET} (${C_MUTED}$apk_size${RESET}) to ${C_PRIMARY}$SELECTED_DEVICE${RESET}..."
 
-  if adb_cmd install -r -d "$apk_file"; then
+  if adb_install "$apk_file"; then
     log_success "App installed successfully!"
     action_launch
     return 0
@@ -2001,7 +2016,7 @@ refresh_device_info() {
   [[ -z "$DEVICE_INFO_KEY" ]] && return 0
   local out name model android
   out="$(adb_cmd shell 'getprop ro.product.marketname; getprop ro.product.model; getprop ro.build.version.release' 2>/dev/null | tr -d '\r')" || true
-  { IFS= read -r name; IFS= read -r model; IFS= read -r android; } <<< "$out"
+  { IFS= read -r name; IFS= read -r model; IFS= read -r android; } <<< "$out" || true
   name="${name:-$model}"
   local kind="usb"
   is_wireless_serial "$DEVICE_INFO_KEY" && kind="wifi"
