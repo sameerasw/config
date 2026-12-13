@@ -454,6 +454,7 @@ load_config() {
     CONFIG_package_name=$(get_config_val "package_name")
     CONFIG_main_activity=$(get_config_val "main_activity" ".MainActivity")
     CONFIG_gradle_task=$(get_config_val "gradle_task" "assembleDebug")
+    CONFIG_gradle_init=$(get_config_val "gradle_init")
     CONFIG_build_variant=$(get_config_val "build_variant" "debug")
     CONFIG_release_type=$(get_config_val "release_type" "apk")
     CONFIG_release_flavors=$(get_config_val "release_flavors")
@@ -477,6 +478,7 @@ load_config() {
     CONFIG_package_name="${CONFIG_package_name:-com.sameerasw.essentials}"
     CONFIG_main_activity="${CONFIG_main_activity:-.MainActivity}"
     CONFIG_gradle_task="${CONFIG_gradle_task:-assembleDebug}"
+    CONFIG_gradle_init=""
     CONFIG_build_variant="${CONFIG_build_variant:-debug}"
     CONFIG_release_type="${CONFIG_release_type:-apk}"
     CONFIG_release_flavors="${CONFIG_release_flavors:-}"
@@ -1127,8 +1129,20 @@ action_build() {
   local gradlew_bin="$GRADLEW"
   local start_time=$(date +%s)
 
+  local init_args=()
+  if [[ -n "${CONFIG_gradle_init:-}" && -z "${VANILLA:-}" ]]; then
+    local init_script="$CONFIG_gradle_init"
+    [[ "$init_script" == /* ]] || init_script="$SCRIPT_DIR/$init_script"
+    if [[ ! -f "$init_script" ]]; then
+      log_error "Gradle init script not found: $init_script"
+      return 1
+    fi
+    init_args=(-I "$init_script")
+    log_info "Local Gradle tweaks: ${C_MUTED}$(basename "$init_script")${RESET}"
+  fi
+
   local BAR_LABEL="${BAR_LABEL:-Debug build}"
-  if run_gradle_with_stats "$gradlew_bin" "$CONFIG_gradle_task" --daemon; then
+  if run_gradle_with_stats "$gradlew_bin" "$CONFIG_gradle_task" --daemon ${init_args[@]+"${init_args[@]}"}; then
     local end_time=$(date +%s)
     local duration=$((end_time - start_time))
     log_success "Build completed successfully in ${BOLD}${duration}s${RESET}!"
@@ -1737,6 +1751,13 @@ action_run_all() {
   action_launch
   echo ""
   action_logs
+}
+
+# Debug run with the project's own build files only, without the local Gradle init script
+action_vanilla_run() {
+  local VANILLA=1
+  local BAR_LABEL="Vanilla debug"
+  action_run_all
 }
 
 action_sync() {
@@ -2565,6 +2586,9 @@ gradle_draw() {
   print_menu_item "S" "Sync" "cs"
   print_menu_item "C" "Clean build" "cc"
   print_menu_item "P" "Properties" "cp" menu
+  if [[ -n "${CONFIG_gradle_init:-}" ]]; then
+    print_menu_item "V" "Vanilla debug run" "cv"
+  fi
 }
 
 gradle_dispatch() {
@@ -2572,6 +2596,7 @@ gradle_dispatch() {
     s) action_sync ;;
     c) action_clean ;;
     p) gradle_props_menu ;;
+    v) action_vanilla_run ;;
     *) log_warn "Unknown gradle command '$1'."; return 1 ;;
   esac
 }
@@ -2921,7 +2946,7 @@ while [[ $# -gt 0 ]]; do
       show_help
       exit 0
       ;;
-    run|build|install|opt|optimized|sync|format|fmt|clean|release|bundle|icons|icon|launch|restart|stop|uninstall|logs|mirror|devices|wifi|editor|open)
+    run|build|install|opt|optimized|vanilla|sync|format|fmt|clean|release|bundle|icons|icon|launch|restart|stop|uninstall|logs|mirror|devices|wifi|editor|open)
       SUBCOMMAND="$1"
       shift
       ;;
@@ -2956,6 +2981,9 @@ case "${SUBCOMMAND:-}" in
     ;;
   opt|optimized)
     action_optimized_debug
+    ;;
+  vanilla)
+    action_vanilla_run
     ;;
   sync)
     action_sync

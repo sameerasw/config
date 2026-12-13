@@ -1,0 +1,16 @@
+// Local-only tweaks for Essentials debug builds, loaded by android-build.sh
+allprojects {
+    pluginManager.withPlugin("com.android.application") {
+        extensions.getByName("androidComponents").finalizeDsl({ android ->
+            android.buildTypes.getByName("debug").debuggable = false
+        } as org.gradle.api.Action)
+
+        configurations.configureEach {
+            if (name.startsWith("debug")) {
+                ["ui-tooling", "ui-tooling-android", "ui-test-manifest"].each {
+                    exclude group: "androidx.compose.ui", module: it
+                }
+            }
+        }
+    }
+}
