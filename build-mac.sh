@@ -291,6 +291,17 @@ build_dmg() {
   log_success "DMG created successfully."
 }
 
+report_missing_keychain_item() {
+  local config_key="$1"
+  local service="$2"
+
+  if [[ -z "$service" ]]; then
+    log_error "  $config_key is not set in $CONFIG_FILE"
+  else
+    log_error "  No keychain item '$service'. Add it with: security add-generic-password -a \"\$USER\" -s $service -w"
+  fi
+}
+
 notarize_dmg() {
   log_info "Notarizing DMG..."
   cd "$CONFIG_output_dir"
@@ -325,7 +336,10 @@ notarize_dmg() {
       --password "$app_password" \
       --wait
   else
-    log_error "Missing notarization credentials. Check keychain services and team_id in config."
+    log_error "Missing notarization credentials:"
+    [[ -z "$CONFIG_team_id" ]] && log_error "  team_id is not set in $CONFIG_FILE"
+    [[ -z "$apple_id" ]] && report_missing_keychain_item apple_id_keychain_service "$CONFIG_apple_id_keychain_service"
+    [[ -z "$app_password" ]] && report_missing_keychain_item app_password_keychain_service "$CONFIG_app_password_keychain_service"
     exit 1
   fi
 
