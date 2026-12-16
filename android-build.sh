@@ -1382,6 +1382,7 @@ action_build_release_flavor() {
   CONFIG_keystore_pass="$cached_pass"
   CONFIG_keystore_alias="$alias_name"
 
+  prepare_mapping_upload
   log_info "Starting Release build in ${C_MUTED}$CONFIG_project_dir${RESET}..."
   local start_time=$(date +%s)
   log_info "Running Gradle task(s): ${BOLD}${tasks[*]}${RESET}..."
@@ -2036,6 +2037,21 @@ load_env_secrets() {
   # shellcheck disable=SC1090
   source "$env_file"
   set +a
+}
+
+prepare_mapping_upload() {
+  local props="$CONFIG_project_dir/sentry.properties"
+  grep -qE "io\.sentry\.android\.gradle|sentry\.android\.gradle" "$CONFIG_project_dir/app/build.gradle.kts" 2>/dev/null || return 0
+  [[ -z "${SENTRY_AUTH_TOKEN:-}" ]] && load_env_secrets
+  if [[ -z "${SENTRY_AUTH_TOKEN:-}" && -f "$props" ]]; then
+    SENTRY_AUTH_TOKEN="$(grep -E '^auth\.token=' "$props" | head -1 | cut -d= -f2-)"
+  fi
+  if [[ -n "${SENTRY_AUTH_TOKEN:-}" ]]; then
+    export SENTRY_AUTH_TOKEN
+    log_info "R8 mapping will be uploaded to Better Stack with this build."
+  else
+    log_warn "No SENTRY_AUTH_TOKEN in .env or sentry.properties: R8 mapping will NOT be uploaded."
+  fi
 }
 
 apk_badging_value() {
