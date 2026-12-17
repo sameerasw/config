@@ -65,6 +65,7 @@ android-build
 | `T` / `format` | Format Kotlin code & optimize imports | `android-build format` |
 | `C` / `clean` | Run `./gradlew clean` + stop daemons | `android-build clean` |
 | `B` / `release` | Build production release artifacts based on `release_type` | `android-build release` |
+| `BT` / `BY` | Release build, then upload the APK to Telegram automatically (`BY` includes the full changelog). Menu only | — |
 | `Y` / `icons` | Download & add Material Symbols vector drawables | `android-build icons` |
 | `W` / `wifi` | Pair and connect via Wireless ADB | `android-build wifi` |
 | `D` / `devices`| Switch/list connected ADB devices | `android-build devices` |

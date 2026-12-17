@@ -2285,8 +2285,15 @@ send_apk_to_tidwib() {
   fi
 }
 
+AUTO_SEND=""
+
 prompt_release_output() {
   local out_dir="$1" apk="${2:-}" flavor="${3:-}"
+  if [[ -n "$AUTO_SEND" && -n "$apk" ]]; then
+    local full=false
+    [[ "$AUTO_SEND" == "y" ]] && full=true
+    send_apk_to_tidwib "$apk" "$flavor" "$full" && return 0
+  fi
   while true; do
     # Drop keys typed while the previous action ran so they can't trigger Finder or another upload.
     perl -MPOSIX -e 'tcflush(0, TCIFLUSH)' 2>/dev/null || true
@@ -2889,6 +2896,8 @@ show_dashboard() {
       c[[:space:]]*|C[[:space:]]*|c[a-zA-Z]*|C[a-zA-Z]*) submenu_run gradle c "${opt:1}" once ;;
       6) run_and_pause action_clean ;;
       b|B) echo ""; action_build_release || pause_return ;;
+      bt|BT|bT|Bt) echo ""; AUTO_SEND=t; action_build_release || pause_return; AUTO_SEND="" ;;
+      by|BY|bY|By) echo ""; AUTO_SEND=y; action_build_release || pause_return; AUTO_SEND="" ;;
       y|Y) run_and_pause action_import_icons ;;
       d|D) submenu_run devices d ;;
       d[[:space:]]*|D[[:space:]]*|d[a-zA-Z0-9]*|D[a-zA-Z0-9]*) submenu_run devices d "${opt:1}" once; keep_screen=1 ;;
