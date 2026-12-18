@@ -1,0 +1,14 @@
+{
+  "folders": [
+    {
+      "path": "../GumroadStats"
+    },
+    {
+      "path": "../essentials/island-sdk"
+    },
+    {
+      "path": "."
+    }
+  ],
+  "settings": {}
+}
