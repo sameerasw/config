@@ -89,6 +89,8 @@ parse_config() {
   CONFIG_dmg_window_size=$(get_config "dmg_window_size" "600,400")
   CONFIG_dmg_icon_size=$(get_config "dmg_icon_size" "128")
   CONFIG_dmg_text_size=$(get_config "dmg_text_size" "16")
+  CONFIG_dmg_app_pos=$(get_config "dmg_app_pos" "100,100")
+  CONFIG_dmg_drop_pos=$(get_config "dmg_drop_pos" "380,100")
 }
 
 # Parse the configuration file
@@ -261,6 +263,10 @@ build_dmg() {
   local width="${window_dims[0]:-600}"
   local height="${window_dims[1]:-400}"
 
+  local app_x app_y drop_x drop_y
+  IFS=',' read -r app_x app_y <<< "$CONFIG_dmg_app_pos"
+  IFS=',' read -r drop_x drop_y <<< "$CONFIG_dmg_drop_pos"
+
   # Build create-dmg command with available options
   local cmd=(
     create-dmg
@@ -268,9 +274,10 @@ build_dmg() {
     --window-pos 200 120
     --window-size "$width" "$height"
     --icon-size "$CONFIG_dmg_icon_size"
-    --icon "$CONFIG_project_name.app" 100 100
+    --text-size "$CONFIG_dmg_text_size"
+    --icon "$CONFIG_project_name.app" "$app_x" "$app_y"
     --hide-extension "$CONFIG_project_name.app"
-    --app-drop-link 380 100
+    --app-drop-link "$drop_x" "$drop_y"
   )
 
   # Add background image if specified
