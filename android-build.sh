@@ -2792,6 +2792,180 @@ devices_dispatch() {
   esac
 }
 
+# --- Emulator submenu ---
+# Virtual devices and system images live on the external SSD; the SDK only holds a symlink to the images.
+EMU_HOME="${ANDROID_EMU_HOME:-/Volumes/sameera-1tb/Android/Emulator}"
+EMU_SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+EMU_AVD_NAME="fold"
+EMU_DEVICE="pixel_9_pro_fold"
+EMU_IMAGE="system-images/android-37.0/google_apis_playstore/arm64-v8a"
+
+emu_ready() {
+  local volume="${EMU_HOME#/Volumes/}"
+  if [[ "$EMU_HOME" == /Volumes/* && ! -d "/Volumes/${volume%%/*}" ]]; then
+    log_warn "SSD '${volume%%/*}' is not connected."
+    return 1
+  fi
+  mkdir -p "$EMU_HOME/avd" "$EMU_HOME/system-images"
+  export ANDROID_AVD_HOME="$EMU_HOME/avd"
+}
+
+emu_refresh() {
+  EMU_AVDS=()
+  local ini
+  for ini in "$EMU_HOME"/avd/*.ini; do
+    if [[ -f "$ini" ]]; then EMU_AVDS+=("$(basename "$ini" .ini)"); fi
+  done
+}
+
+# Prints the adb serial of the running emulator for an AVD name.
+emu_serial() {
+  local serial
+  for serial in $(adb devices | awk '/^emulator-/ {print $1}'); do
+    if [[ "$(adb -s "$serial" emu avd name 2>/dev/null | head -1 | tr -d '\r')" == "$1" ]]; then
+      echo "$serial"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Picks AVD number $1, or the only one when no number is given.
+emu_pick() {
+  local n="${1:-1}"
+  if [[ ! "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > ${#EMU_AVDS[@]} )); then
+    log_warn "No emulator [$n]. Use s to set one up."
+    return 1
+  fi
+  EMU_PICK="${EMU_AVDS[$((n - 1))]}"
+}
+
+# The stock profile ships with 2 GB of RAM and GPU off, which crawls on a foldable.
+emu_tune() {
+  local config="$1" key tmp="$1.tmp" skin="$EMU_HOME/skins/$EMU_DEVICE"
+  local settings=(hw.gpu.enabled=yes hw.gpu.mode=host hw.ramSize=6144M hw.cpu.ncore=6 vm.heapSize=576M hw.keyboard=yes)
+  if [[ -f "$skin/default/layout" ]]; then
+    settings+=("skin.name=$EMU_DEVICE" "skin.path=$skin" showDeviceFrame=yes)
+  fi
+  for key in "${settings[@]}"; do
+    grep -v "^${key%%=*}[ =]" "$config" > "$tmp" || true
+    echo "$key" >> "$tmp"
+    mv "$tmp" "$config"
+  done
+}
+
+# Device frames normally ship with Android Studio, so fetch this one from its source tree.
+emu_skin() {
+  local dest="$EMU_HOME/skins/$EMU_DEVICE" dir file
+  local url="https://android.googlesource.com/platform/tools/adt/idea/+/refs/heads/mirror-goog-studio-main/artwork/resources/device-art-resources/$EMU_DEVICE"
+  for dir in default closed; do
+    mkdir -p "$dest/$dir"
+    for file in back.webp mask.webp layout; do
+      [[ -s "$dest/$dir/$file" ]] && continue
+      if ! curl -sSf "$url/$dir/$file?format=TEXT" | base64 -d > "$dest/$dir/$file.part"; then
+        rm -f "$dest/$dir/$file.part"
+        return 1
+      fi
+      mv "$dest/$dir/$file.part" "$dest/$dir/$file"
+    done
+  done
+}
+
+emu_setup() {
+  local link="$EMU_SDK/system-images" tools="$EMU_SDK/cmdline-tools/latest/bin"
+  if [[ -d "$link" && ! -L "$link" ]]; then
+    log_warn "$link already holds images. Move them to $EMU_HOME/system-images and delete the folder first."
+    return 1
+  fi
+  [[ -L "$link" ]] || ln -s "$EMU_HOME/system-images" "$link"
+  if [[ ! -f "$EMU_SDK/$EMU_IMAGE/system.img" ]]; then
+    "$tools/sdkmanager" "$EMU_IMAGE" || return 1
+  fi
+  if [[ ! -f "$EMU_HOME/avd/$EMU_AVD_NAME.ini" ]]; then
+    echo no | "$tools/avdmanager" create avd -n "$EMU_AVD_NAME" -d "$EMU_DEVICE" -k "${EMU_IMAGE//\//;}" \
+      || echo no | "$tools/avdmanager" create avd -n "$EMU_AVD_NAME" -d "$EMU_DEVICE" -k "$EMU_IMAGE" \
+      || return 1
+  fi
+  emu_skin || log_warn "No device frame, the skin download failed."
+  emu_tune "$EMU_HOME/avd/$EMU_AVD_NAME.avd/config.ini"
+}
+
+emu_start() {
+  emu_pick "$1" || return 1
+  shift
+  local serial i
+  if serial=$(emu_serial "$EMU_PICK"); then
+    SELECTED_DEVICE="$serial"
+    log_info "$EMU_PICK is already running."
+    return 0
+  fi
+  nohup "$EMU_SDK/emulator/emulator" -avd "$EMU_PICK" "$@" > "$EMU_HOME/$EMU_PICK.log" 2>&1 &
+  disown
+  log_info "Booting $EMU_PICK..."
+  for ((i = 0; i < 90; i++)); do
+    sleep 2
+    if serial=$(emu_serial "$EMU_PICK") && [[ "$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; then
+      SELECTED_DEVICE="$serial"
+      return 0
+    fi
+  done
+  log_warn "Not booted yet. See $EMU_HOME/$EMU_PICK.log"
+  return 1
+}
+
+# Sends an emulator console command (kill, fold, unfold) to AVD number $2.
+emu_console() {
+  emu_pick "$2" || return 1
+  local serial
+  serial=$(emu_serial "$EMU_PICK") || { log_warn "$EMU_PICK is not running."; return 1; }
+  adb -s "$serial" emu "$1" >/dev/null || return 1
+  if [[ "$1" == "kill" && "${SELECTED_DEVICE:-}" == "$serial" ]]; then
+    SELECTED_DEVICE=""
+  fi
+}
+
+emulator_draw() {
+  print_header "emulator" "${C_MUTED}${EMU_HOME}${RESET}"
+  if ! emu_ready; then return 0; fi
+  emu_refresh
+  print_section "DEVICES"
+  if (( ${#EMU_AVDS[@]} == 0 )); then
+    box_row "${C_MUTED}None yet, use S to set up${RESET}"
+  fi
+  local i marker
+  for ((i = 0; i < ${#EMU_AVDS[@]}; i++)); do
+    marker="${C_MUTED}○${RESET}"
+    emu_serial "${EMU_AVDS[$i]}" >/dev/null && marker="${C_SUCCESS}●${RESET}"
+    print_menu_item "$((i + 1))" "${marker} ${EMU_AVDS[$i]}" "start"
+  done
+  print_section "ACTIONS"
+  print_menu_item "C" "Cold boot" "emc [n]"
+  print_menu_item "F" "Fold" "emf [n]"
+  print_menu_item "U" "Unfold" "emu [n]"
+  print_menu_item "K" "Stop" "emk [n]"
+  print_menu_item "S" "Set up fold device" "ems"
+}
+
+emulator_dispatch() {
+  check_adb
+  emu_ready || return 1
+  emu_refresh
+  local sub="${1#em}" arg="$2"
+  if [[ "$sub" =~ ^([a-z])([0-9]+)$ ]]; then
+    sub="${BASH_REMATCH[1]}"
+    arg="${BASH_REMATCH[2]}"
+  fi
+  case "$sub" in
+    [0-9]*) emu_start "$sub" ;;
+    c) emu_start "$arg" -no-snapshot-load ;;
+    f) emu_console fold "$arg" ;;
+    u) emu_console unfold "$arg" ;;
+    k) emu_console kill "$arg" ;;
+    s) emu_setup ;;
+    *) log_warn "Unknown emulator command '$sub'."; return 1 ;;
+  esac
+}
+
 # --- Interactive TUI Dashboard ---
 show_dashboard() {
   bar_start || true
@@ -2845,6 +3019,7 @@ show_dashboard() {
     box_titled "├" "┤" "DEVICE"
     grid_item "A" "App" menu
     grid_item "D" "Devices" menu
+    grid_item "EM" "Emulator" menu
     grid_flush
 
     box_titled "├" "┤" "OTHER"
@@ -2907,6 +3082,8 @@ show_dashboard() {
         select_device
         ;;
       e|E) action_open_editor || true; keep_screen=1 ;;
+      [eE][mM]) submenu_run emulator @ ;;
+      [eE][mM]?*) submenu_run emulator @ "${opt:2}" once; keep_screen=1 ;;
       q|Q) quit_and_cleanup ;;
       "") ;;
       *) log_warn "Invalid input."; keep_screen=1 ;;
@@ -2958,6 +3135,7 @@ show_help() {
   echo -e "  devices             List connected devices"
   echo -e "  project (P)         Switch active project"
   echo -e "  editor (E)          Open workspace / project in Antigravity IDE"
+  echo -e "  emulator (EM)       Set up, start and fold emulators on the external SSD"
   echo -e "  help                Show this help message\n"
   echo -e "${BOLD}Examples:${RESET}"
   echo -e "  $0                                   # Interactive menu"
@@ -2986,7 +3164,7 @@ while [[ $# -gt 0 ]]; do
       show_help
       exit 0
       ;;
-    run|build|install|opt|optimized|vanilla|sync|format|fmt|clean|release|bundle|icons|icon|launch|restart|stop|uninstall|logs|mirror|devices|wifi|editor|open)
+    run|build|install|opt|optimized|vanilla|sync|format|fmt|clean|release|bundle|icons|icon|launch|restart|stop|uninstall|logs|mirror|devices|wifi|editor|open|emulator|em)
       SUBCOMMAND="$1"
       shift
       ;;
@@ -3067,6 +3245,13 @@ case "${SUBCOMMAND:-}" in
     ;;
   editor|open)
     action_open_editor
+    ;;
+  emulator|em)
+    if (( ${#ARGS[@]} > 0 )); then
+      submenu_run emulator @ "${ARGS[*]}" once
+    else
+      submenu_run emulator @
+    fi
     ;;
   "")
     show_dashboard
