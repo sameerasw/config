@@ -6,7 +6,7 @@ allprojects {
         } as org.gradle.api.Action)
 
         configurations.configureEach {
-            if (name.startsWith("debug")) {
+            if (name.toLowerCase().contains("debug")) {
                 ["ui-tooling", "ui-tooling-android", "ui-test-manifest"].each {
                     exclude group: "androidx.compose.ui", module: it
                 }

@@ -458,6 +458,7 @@ load_config() {
     CONFIG_build_variant=$(get_config_val "build_variant" "debug")
     CONFIG_release_type=$(get_config_val "release_type" "apk")
     CONFIG_release_flavors=$(get_config_val "release_flavors")
+    CONFIG_debug_flavors=$(get_config_val "debug_flavors")
     CONFIG_keystore_file=$(get_config_val "keystore_file")
     CONFIG_keystore_alias=$(get_config_val "keystore_alias")
     CONFIG_keystore_pass=$(get_config_val "keystore_pass")
@@ -482,6 +483,7 @@ load_config() {
     CONFIG_build_variant="${CONFIG_build_variant:-debug}"
     CONFIG_release_type="${CONFIG_release_type:-apk}"
     CONFIG_release_flavors="${CONFIG_release_flavors:-}"
+    CONFIG_debug_flavors=""
     CONFIG_keystore_file="${CONFIG_keystore_file:-}"
     CONFIG_keystore_alias="${CONFIG_keystore_alias:-}"
     CONFIG_keystore_pass="${CONFIG_keystore_pass:-}"
@@ -495,6 +497,8 @@ load_config() {
     CONFIG_telegram_topic_id="${CONFIG_telegram_topic_id:-$DEFAULT_TELEGRAM_TOPIC_ID}"
     CONFIG_changelog_skip_pattern="${CONFIG_changelog_skip_pattern:-$DEFAULT_CHANGELOG_SKIP_PATTERN}"
   fi
+
+  DEBUG_FLAVOR=""
 
   if [[ -n "$CONFIG_java_home" && -d "$CONFIG_java_home" ]]; then
     export JAVA_HOME="$CONFIG_java_home"
@@ -649,8 +653,15 @@ find_built_apk() {
     return 0
   fi
 
-  # Auto find newest APK matching variant inside outputs/apk
+  # Only the picked flavor's folder: an up-to-date build keeps its old date, so the newest APK can be another flavor's
   local found
+  if [[ -n "${DEBUG_FLAVOR:-}" ]]; then
+    found=$(find "$project_path" -maxdepth 8 -name "*-${CONFIG_build_variant}.apk" 2>/dev/null | grep "/build/outputs/apk/${DEBUG_FLAVOR}/" | xargs ls -t 2>/dev/null | head -1 || true)
+    echo "$found"
+    return 0
+  fi
+
+  # Auto find newest APK matching variant inside outputs/apk
   found=$(find "$project_path" -maxdepth 8 -name "*-${CONFIG_build_variant}.apk" 2>/dev/null | grep "/build/outputs/apk/" | xargs ls -t 2>/dev/null | head -1 || true)
   if [[ -z "$found" ]]; then
     found=$(find "$project_path" -maxdepth 8 -name "*.apk" 2>/dev/null | grep "/build/outputs/apk/" | xargs ls -t 2>/dev/null | head -1 || true)
@@ -1124,6 +1135,10 @@ run_gradle_with_stats() {
 }
 
 action_build() {
+  local CONFIG_gradle_task="$CONFIG_gradle_task"
+  if [[ -n "${DEBUG_FLAVOR:-}" ]]; then
+    CONFIG_gradle_task="assemble$(capitalize "$DEBUG_FLAVOR")Debug"
+  fi
   log_info "Starting Gradle build: ${BOLD}$CONFIG_gradle_task${RESET} in ${C_MUTED}$CONFIG_project_dir${RESET}..."
   cd "$CONFIG_project_dir"
 
@@ -1254,6 +1269,8 @@ action_build_release() {
   local flavors=()
   if [[ -z "${CONFIG_release_flavors:-}" ]]; then
     flavors=("")
+  elif [[ -n "${FLAVOR_ARG:-}" ]]; then
+    flavors=("$FLAVOR_ARG")
   else
     local all_flavors=()
     IFS=',' read -r -a all_flavors <<< "$CONFIG_release_flavors"
@@ -1286,7 +1303,7 @@ action_build_release_flavor() {
     cap="$(printf '%s' "$flavor" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
     apk_sub="$flavor/release"
     bundle_sub="${flavor}Release"
-    out_name="app-${flavor}-release"
+    out_name="$(get_config_val "release_name_${flavor}" "app-${flavor}-release")"
     log_info "Release flavor: ${BOLD}${flavor}${RESET}"
   fi
   cd "$CONFIG_project_dir"
@@ -1814,19 +1831,45 @@ has_optimized_build_config() {
   return 1
 }
 
-# Asks which product flavor to use for a debug build; empty result means no flavors are configured.
+capitalize() { printf '%s' "$1" | awk '{print toupper(substr($0,1,1)) substr($0,2)}'; }
+
+flavor_state_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/android-build/flavor-${CONFIG_package_name}"; }
+
+last_debug_flavor() { cat "$(flavor_state_file)" 2>/dev/null || true; }
+
+# Sets DEBUG_FLAVOR from a comma-separated list, with the last pick as the default. Empty without flavors.
 choose_debug_flavor() {
-  if [[ -z "${CONFIG_release_flavors:-}" ]]; then
-    return 0
+  local list="$1"
+  DEBUG_FLAVOR=""
+  [[ -z "$list" ]] && return 0
+  local all_flavors=() i default=1 last
+  IFS=',' read -r -a all_flavors <<< "$list"
+  if [[ -n "${FLAVOR_ARG:-}" ]]; then
+    DEBUG_FLAVOR="$FLAVOR_ARG"
+  elif (( ${#all_flavors[@]} == 1 )); then
+    DEBUG_FLAVOR="${all_flavors[0]}"
+  else
+    last="$(last_debug_flavor)"
+    for i in "${!all_flavors[@]}"; do
+      [[ "${all_flavors[$i]}" == "$last" ]] && default=$((i + 1))
+    done
+    pick_option "Build flavor" "$default" "${all_flavors[@]}" || return 1
+    DEBUG_FLAVOR="${all_flavors[$((PICK_INDEX - 1))]}"
   fi
-  local all_flavors=()
-  IFS=',' read -r -a all_flavors <<< "$CONFIG_release_flavors"
-  if (( ${#all_flavors[@]} == 1 )); then
-    echo "${all_flavors[0]}"
-    return 0
-  fi
-  pick_option "Build flavor" 1 "${all_flavors[@]}" || return 1
-  echo "${all_flavors[$((PICK_INDEX - 1))]}"
+  mkdir -p "$(dirname "$(flavor_state_file)")" 2>/dev/null && printf '%s' "$DEBUG_FLAVOR" > "$(flavor_state_file)" || true
+  log_info "Flavor: ${BOLD}${DEBUG_FLAVOR}${RESET}"
+}
+
+# Accepts a flavor as a command line argument, such as `android-build.sh run essentials.android.config lite`
+read_flavor_arg() {
+  FLAVOR_ARG=""
+  local arg flavor all_flavors=()
+  IFS=',' read -r -a all_flavors <<< "${CONFIG_debug_flavors:-${CONFIG_release_flavors:-}}"
+  for arg in ${ARGS[@]+"${ARGS[@]}"}; do
+    for flavor in ${all_flavors[@]+"${all_flavors[@]}"}; do
+      [[ "$(to_lower "$arg")" == "$flavor" ]] && FLAVOR_ARG="$flavor"
+    done
+  done
   return 0
 }
 
@@ -1834,25 +1877,13 @@ action_optimized_debug() {
   local gradle_file
   gradle_file=$(find_app_gradle_file)
 
-  local flavor=""
-  flavor=$(choose_debug_flavor) || return 1
-  local original_task="$CONFIG_gradle_task"
-  if [[ -n "$flavor" ]]; then
-    local cap
-    cap="$(printf '%s' "$flavor" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
-    CONFIG_gradle_task="assemble${cap}Debug"
-    log_info "Flavor: ${BOLD}${flavor}${RESET}"
-  fi
-
   if [[ -z "$gradle_file" || ! -f "$gradle_file" ]]; then
     log_error "Could not locate app build.gradle(.kts) file."
-    CONFIG_gradle_task="$original_task"
     return 1
   fi
 
   if ! grep -q "optimized dev build" "$gradle_file"; then
     log_error "Optimized dev build pattern not found in $gradle_file."
-    CONFIG_gradle_task="$original_task"
     return 1
   fi
 
@@ -1906,7 +1937,6 @@ with open(filepath, 'w') as f:
   cleanup_optimized_block
   trap - EXIT INT TERM HUP
   (( BAR_ACTIVE )) && trap 'bar_stop' EXIT
-  CONFIG_gradle_task="$original_task"
 
   if [[ $build_failed -ne 0 ]]; then
     log_error "Optimized debug build/install encountered errors."
@@ -3036,12 +3066,13 @@ show_dashboard() {
     case "$opt" in
       r|R|1)
         if [[ "$CONFIG_show_run_debug" == "true" ]]; then
-          run_and_pause action_run_all
+          choose_debug_flavor "$CONFIG_debug_flavors" && run_and_pause action_run_all
         else
           log_warn "Invalid input."; keep_screen=1
         fi
         ;;
       i|I|2)
+        choose_debug_flavor "$CONFIG_debug_flavors" || continue
         while true; do
           echo ""
           if action_build; then
@@ -3052,6 +3083,7 @@ show_dashboard() {
         ;;
       o|O)
         if has_optimized_build_config; then
+          choose_debug_flavor "${CONFIG_debug_flavors:-$CONFIG_release_flavors}" || continue
           while true; do
             echo ""
             action_optimized_debug || true
@@ -3141,6 +3173,7 @@ show_help() {
   echo -e "  $0                                   # Interactive menu"
   echo -e "  $0 run essentials.android.config     # Complete run for Essentials"
   echo -e "  $0 opt essentials.android.config     # Optimized debug build & install"
+  echo -e "  $0 run essentials.android.config lite # Same, with a flavor instead of the prompt"
   echo -e "  $0 format                            # Format & optimize Kotlin code"
   echo -e "  $0 icons                             # Download & add drawables"
   echo -e "  $0 clean                             # Gradle clean & daemon restart"
@@ -3186,6 +3219,17 @@ while [[ $# -gt 0 ]]; do
 done
 
 load_config "${CONFIG_FILE:-}"
+read_flavor_arg
+
+case "${SUBCOMMAND:-}" in
+  run|build|vanilla) choose_debug_flavor "$CONFIG_debug_flavors" || exit 1 ;;
+  opt|optimized) choose_debug_flavor "${CONFIG_debug_flavors:-$CONFIG_release_flavors}" || exit 1 ;;
+  install)
+    # Installs what was built last, so it only asks when there is nothing to go by
+    [[ -n "$CONFIG_debug_flavors" && -z "$FLAVOR_ARG" ]] && FLAVOR_ARG="$(last_debug_flavor)"
+    choose_debug_flavor "$CONFIG_debug_flavors" || exit 1
+    ;;
+esac
 
 case "${SUBCOMMAND:-}" in
   run)

@@ -101,6 +101,8 @@ release_type_play=both
 - `[B]` / `release` asks which flavor to build (`[A]` builds all of them) and runs `assemble<Flavor>Release` or `bundle<Flavor>Release` per `release_type_<flavor>`, falling back to `release_type`.
 - `release_type_<flavor>` can be `apk`, `aab` or `both`.
 - Artifacts are signed with the project keystore, and the keystore password is asked once for all flavors.
-- Signed APKs are named `app-<flavor>-release.apk` (for example `app-github-release.apk`).
+- Signed APKs are named `app-<flavor>-release.apk` (for example `app-github-release.apk`). `release_name_<flavor>` overrides it.
+- `debug_flavors=full,lite` makes `[I]`, `[R]` and `[O]` ask for a flavor. The last pick is the default, and `[Enter]` re-installs it without asking.
+- On the command line, add the flavor to skip the question: `./android-build.sh run essentials.android.config lite`.
 - `[O]` Optimized debug also asks which flavor to build (it runs `assemble<Flavor>Debug` with the optimized settings) when `release_flavors` is set.
 - Without `release_flavors` the script behaves exactly as before.
